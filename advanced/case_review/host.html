@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>case-review · mini MCP Apps host</title>
+<style>
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; color:#1d2433;
+         display:grid; grid-template-columns:330px 1fr; height:100vh; }
+  aside { border-right:1px solid #e4e7ec; overflow:auto; background:#f6f7f9; }
+  aside header { padding:12px; border-bottom:1px solid #e4e7ec; }
+  aside h1 { font-size:15px; margin:0; } aside p { margin:4px 0 0; color:#667085; font-size:12px; }
+  input { width:100%; margin-top:8px; padding:4px 8px; font:inherit; box-sizing:border-box; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { padding:6px 12px; border-bottom:1px solid #eef0f3; cursor:pointer; font-size:13px; }
+  li:hover, li.active { background:#e8f0fe; }
+  li .meta { color:#667085; font-size:12px; } li .flag { color:#b42318; font-weight:600; }
+  main { overflow:auto; padding:12px; }
+  .log { font:12px ui-monospace,Consolas,monospace; color:#667085; white-space:pre-wrap;
+         border-top:1px dashed #e4e7ec; margin-top:12px; padding-top:8px; max-height:160px; overflow:auto; }
+  iframe { width:100%; border:1px solid #e4e7ec; border-radius:8px; min-height:300px; }
+</style>
+</head>
+<body>
+<aside>
+  <header>
+    <h1>case-review · mini host</h1>
+    <p>Host MCP Apps tối giản: model gọi <code>review_case</code>, UI chạy trong iframe sandbox.</p>
+    <input id="filter" placeholder="Lọc: case_id hoặc primary_issue">
+  </header>
+  <ul id="cases"></ul>
+</aside>
+<main>
+  <div id="frame"><p style="color:#667085">Chọn một case bên trái.</p></div>
+  <div class="log" id="log"></div>
+</main>
+<script>
+"use strict";
+// Phía HOST của giao thức MCP Apps: View (iframe) <-> host qua JSON-RPC postMessage,
+// host <-> server case-review qua /api/* (server dùng MCP client in-process).
+const log = (text) => { const l = document.getElementById("log"); l.textContent = text + "\n" + l.textContent; };
+let iframe = null, viewReady = false, pendingResult = null, pendingArgs = null;
+
+async function api(path, body) {
+  const res = await fetch(path, { method: body ? "POST" : "GET",
+    headers: { "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  if (!res.ok) throw new Error(await res.text());
+  return res.json();
+}
+
+function toView(message) { iframe.contentWindow.postMessage(message, "*"); }
+
+window.addEventListener("message", async (event) => {
+  if (!iframe || event.source !== iframe.contentWindow) return;  // chỉ nhận từ View của mình
+  const msg = event.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  log("view → host: " + (msg.method || "response"));
+  if (msg.method === "ui/initialize") {
+    toView({ jsonrpc: "2.0", id: msg.id, result: {
+      protocolVersion: "2026-01-26",
+      hostInfo: { name: "day24-mini-host", version: "1.0.0" },
+      hostCapabilities: { serverTools: {} },
+      hostContext: { theme: "light", displayMode: "inline" } } });
+  } else if (msg.method === "ui/notifications/initialized") {
+    viewReady = true;
+    flush();
+  } else if (msg.method === "tools/call") {
+    try {
+      const result = await api("/api/call", msg.params);
+      log("host → server: tools/call " + msg.params.name);
+      toView({ jsonrpc: "2.0", id: msg.id, result });
+    } catch (err) {
+      toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: err.message } });
+    }
+    if (msg.params && msg.params.name === "flag_case") loadCases();
+  } else if (msg.method === "ui/notifications/size-changed") {
+    iframe.style.height = Math.max(300, msg.params.height + 4) + "px";
+  } else if (msg.id !== undefined && msg.method) {
+    toView({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "not supported by mini host" } });
+  }
+});
+
+function flush() {
+  if (!viewReady || !pendingResult) return;
+  toView({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: pendingArgs } });
+  toView({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: pendingResult });
+  pendingResult = null;
+}
+
+async function openCase(caseId) {
+  document.querySelectorAll("li").forEach((li) => li.classList.toggle("active", li.dataset.id === caseId));
+  // Mỗi lần "model" gọi review_case thì host mở một View mới, như trong hội thoại thật.
+  const [html, result] = await Promise.all([
+    api("/api/resource"), api("/api/call", { name: "review_case", arguments: { case_id: caseId } })]);
+  log("model → server: tools/call review_case " + caseId);
+  viewReady = false; pendingArgs = { case_id: caseId }; pendingResult = result;
+  iframe = document.createElement("iframe");
+  iframe.setAttribute("sandbox", "allow-scripts");   // không allow-same-origin
+  iframe.srcdoc = html.text;
+  document.getElementById("frame").replaceChildren(iframe);
+}
+
+let allCases = [];
+async function loadCases() {
+  const result = await api("/api/call", { name: "list_cases", arguments: {} });
+  allCases = (result.structuredContent && result.structuredContent.cases) || [];
+  renderList();
+}
+function renderList() {
+  const q = document.getElementById("filter").value.trim().toLowerCase();
+  const ul = document.getElementById("cases");
+  const active = document.querySelector("li.active");
+  const activeId = active && active.dataset.id;
+  ul.replaceChildren(...allCases.filter((c) => !q || c.case_id.toLowerCase().includes(q)
+      || String(c.primary_issue).includes(q)).map((c) => {
+    const li = document.createElement("li");
+    li.dataset.id = c.case_id;
+    if (c.case_id === activeId) li.classList.add("active");
+    const name = document.createElement("div"); name.textContent = c.case_id;
+    if (c.flagged) { const f = document.createElement("span"); f.className = "flag"; f.textContent = "  ⚑"; name.appendChild(f); }
+    const meta = document.createElement("div"); meta.className = "meta";
+    meta.textContent = c.primary_issue + " · " + c.case_status + " · conf " + c.confidence
+      + " · " + c.recommended_refund_brl + " BRL" + (c.data_conflicts ? " · conflict" : "");
+    li.append(name, meta);
+    li.addEventListener("click", () => openCase(c.case_id));
+    return li;
+  }));
+}
+document.getElementById("filter").addEventListener("input", renderList);
+loadCases().catch((err) => log("lỗi: " + err.message));
+</script>
+</body>
+</html>
